@@ -1,0 +1,72 @@
+// Each #kernel tells which function to compile; you can have many kernels
+#pragma kernel CSMain
+#include "SHCore.hlsl"
+
+// Create a RenderTexture with enableRandomWrite flag and set it
+// with cs.SetTexture
+RWStructuredBuffer<float4> RWSHBuffer;
+TextureCube _Cubemap;
+SamplerState sampler_Cubemap;
+
+#define DEGREE 16
+/**
+    phi = 2 *PI *u
+    theta = rcos(2v-1)
+
+    x = sqrt(1 - u2) cos(phi)
+    y = sqrt(1 - u2) sin(phi)
+    z = u
+*/
+float4 UniformSampleSphere(float2 uv){
+    float phi = 2 * PI * uv.x;
+    float cosTheta = 1 - 2*uv.y;
+    float sinTheta = sqrt(1 - cosTheta * cosTheta);
+
+    float3 h;
+    h.x = sinTheta * cos(phi);
+    h.y = sinTheta * sin(phi);
+    h.z = cosTheta;
+    float pdf = 1.0/(4*PI);
+    return float4(h,pdf);
+}
+
+float hash(float3 p){
+    p = frac(p * 0.318 + 0.1);
+    p *= 17.0;
+    return frac( p.x * p.y * p.z *(p.x + p.y + p.z));
+}
+
+float n11(float n){
+    return frac(sin(n) * 100000);
+}
+
+[numthreads(DEGREE,1,1)]
+void CSMain (uint3 id : SV_DispatchThreadID)
+{
+    int sampleNum = 1000;
+    float weight = 4 * PI;
+    float factor = weight / sampleNum;
+    
+    float4 coefs[DEGREE];
+    for(int i=0;i< DEGREE;i++){
+        coefs[i] = 0;
+    }
+
+    for(int i=0;i<sampleNum;i++){
+        float x = hash(i);
+        float y = hash(i +id.x);
+        float2 uv = float2(x,y);
+        float3 p = UniformSampleSphere(uv).xyz;
+        p = normalize(p);
+
+        float h[DEGREE] = {
+            Y0(p),Y1(p),Y2(p),Y3(p),Y4(p),Y5(p),Y6(p),Y7(p),Y8(p),Y9(p),Y10(p),Y11(p),Y12(p),Y13(p),Y14(p),Y15(p),
+        };
+        float4 c = _Cubemap.SampleLevel(sampler_Cubemap,p,0);
+        // c = normalize(c);
+        for(int t = 0;t < DEGREE;t++){
+            coefs[t] += h[t] * c;
+        }
+    }
+    RWSHBuffer[id.x] = factor * coefs[id.x];
+}
