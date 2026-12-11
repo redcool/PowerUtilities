@@ -2,71 +2,114 @@
 #pragma kernel CSMain
 #include "SHCore.hlsl"
 
-// Create a RenderTexture with enableRandomWrite flag and set it
-// with cs.SetTexture
 RWStructuredBuffer<float4> RWSHBuffer;
 TextureCube _Cubemap;
 SamplerState sampler_Cubemap;
 
-#define DEGREE 16
-/**
-    phi = 2 *PI *u
-    theta = rcos(2v-1)
+int _FaceSize;            // Deterministic integration resolution per cubemap face (default 32 -> 6*32*32 = 6144 texels)
+float _SampleMip;         // Mip level matched to cubemap.width / _FaceSize for prefiltered box integration
+float _WindowingStrength; // Optional Hanning anti-ringing window [0..1] (0 = lossless)
+int _ConvolveLambert;     // 0 = Raw Radiance (SH16 clarity), 1 = Pre-convolved Lambert Diffuse Irradiance
 
-    x = sqrt(1 - u2) cos(phi)
-    y = sqrt(1 - u2) sin(phi)
-    z = u
-*/
-float4 UniformSampleSphere(float2 uv){
-    float phi = 2 * PI * uv.x;
-    float cosTheta = 1 - 2*uv.y;
-    float sinTheta = sqrt(1 - cosTheta * cosTheta);
+#define SH_COEF_COUNT 16
 
-    float3 h;
-    h.x = sinTheta * cos(phi);
-    h.y = sinTheta * sin(phi);
-    h.z = cosTheta;
-    float pdf = 1.0/(4*PI);
-    return float4(h,pdf);
-}
-
-float hash(float3 p){
-    p = frac(p * 0.318 + 0.1);
-    p *= 17.0;
-    return frac( p.x * p.y * p.z *(p.x + p.y + p.z));
-}
-
-float n11(float n){
-    return frac(sin(n) * 100000);
-}
-
-[numthreads(DEGREE,1,1)]
-void CSMain (uint3 id : SV_DispatchThreadID)
+// Exact spherical area of [0, x] x [0, y] projected onto the unit sphere
+float AreaElement(float x, float y)
 {
-    int sampleNum = 1000;
-    float weight = 4 * PI;
-    float factor = weight / sampleNum;
-    
-    float4 coefs[DEGREE];
-    for(int i=0;i< DEGREE;i++){
-        coefs[i] = 0;
+    return atan2(x * y, sqrt(x * x + y * y + 1.0));
+}
+
+float TexelSolidAngle(float x0, float y0, float x1, float y1)
+{
+    return AreaElement(x1, y1) - AreaElement(x0, y1) - AreaElement(x1, y0) + AreaElement(x0, y0);
+}
+
+float3 CubemapFaceDir(int face, float s, float t)
+{
+    if (face == 0) return normalize(float3( 1.0,  t,  s));
+    if (face == 1) return normalize(float3(-1.0,  t,  s));
+    if (face == 2) return normalize(float3( s,  1.0,  t));
+    if (face == 3) return normalize(float3( s, -1.0,  t));
+    if (face == 4) return normalize(float3( s,  t,  1.0));
+    return normalize(float3( s,  t, -1.0));
+}
+
+uint GetBandFromIndex(uint idx)
+{
+    if (idx == 0) return 0;
+    if (idx < 4)  return 1;
+    if (idx < 9)  return 2;
+    return 3;
+}
+
+float GetBandScale(uint band)
+{
+    float scale = 1.0;
+
+    if (_ConvolveLambert != 0)
+    {
+        if (band == 1)      scale *= SH_LAMBERT_L1;
+        else if (band == 2) scale *= SH_LAMBERT_L2;
+        else if (band >= 3) scale *= SH_LAMBERT_L3;
     }
 
-    for(int i=0;i<sampleNum;i++){
-        float x = hash(i);
-        float y = hash(i +id.x);
-        float2 uv = float2(x,y);
-        float3 p = UniformSampleSphere(uv).xyz;
-        p = normalize(p);
+    float wStrength = saturate(_WindowingStrength);
+    if (wStrength > 0.0 && band > 0)
+    {
+        // Hanning window cos^2(PI * l / (2 * (Lmax + 1))) with Lmax = 3 -> denominator = 8
+        float c = cos(PI * (float)band / 8.0);
+        float hanning = c * c;
+        scale *= lerp(1.0, hanning, wStrength);
+    }
 
-        float h[DEGREE] = {
-            Y0(p),Y1(p),Y2(p),Y3(p),Y4(p),Y5(p),Y6(p),Y7(p),Y8(p),Y9(p),Y10(p),Y11(p),Y12(p),Y13(p),Y14(p),Y15(p),
-        };
-        float4 c = _Cubemap.SampleLevel(sampler_Cubemap,p,0);
-        // c = normalize(c);
-        for(int t = 0;t < DEGREE;t++){
-            coefs[t] += h[t] * c;
+    return scale;
+}
+
+[numthreads(SH_COEF_COUNT, 1, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    uint coefIdx = id.x;
+    if (coefIdx >= SH_COEF_COUNT)
+        return;
+
+    int faceSize = (_FaceSize > 0) ? _FaceSize : 32;
+    float invN = 2.0 / (float)faceSize;
+    float mip = max(0.0, _SampleMip);
+
+    float3 sum = 0.0;
+    float totalWeight = 0.0;
+
+    // 100% deterministic exact solid-angle integration over all 6 cubemap faces.
+    // Each thread computes ONLY its own SH basis coefficient (16x less ALU than computing all 16 per thread).
+    for (int face = 0; face < 6; face++)
+    {
+        for (int iy = 0; iy < faceSize; iy++)
+        {
+            float y0 = (float)iy * invN - 1.0;
+            float y1 = (float)(iy + 1) * invN - 1.0;
+            float t = 0.5 * (y0 + y1);
+
+            for (int ix = 0; ix < faceSize; ix++)
+            {
+                float x0 = (float)ix * invN - 1.0;
+                float x1 = (float)(ix + 1) * invN - 1.0;
+                float s = 0.5 * (x0 + x1);
+
+                float dOmega = TexelSolidAngle(x0, y0, x1, y1);
+                float3 dir = CubemapFaceDir(face, s, t);
+                float3 col = _Cubemap.SampleLevel(sampler_Cubemap, dir, mip).rgb;
+                float basis = EvalSHBasis(coefIdx, dir);
+
+                sum += col * (basis * dOmega);
+                totalWeight += dOmega;
+            }
         }
     }
-    RWSHBuffer[id.x] = factor * coefs[id.x];
+
+    float normFactor = (totalWeight > 0.0) ? ((4.0 * PI) / totalWeight) : 1.0;
+    uint band = GetBandFromIndex(coefIdx);
+    float bandScale = GetBandScale(band);
+
+    RWSHBuffer[coefIdx] = float4(sum * (normFactor * bandScale), 1.0);
 }
+

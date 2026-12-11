@@ -3,7 +3,7 @@ Shader "Unlit/ShowSH 16"
     Properties
     {
         _MainTex ("Texture", 2D) = "white" {}
-        [Enum(SH9,0,SH16,1)]_Mode("_Mode",int) = 0
+        [Enum(SH9,0,SH16,1,SH9_Irradiance,2)]_Mode("_Mode",int) = 0
     }
 
     SubShader
@@ -46,13 +46,15 @@ Shader "Unlit/ShowSH 16"
                 return o;
             }
 
-            fixed4 frag (v2f i) : SV_Target
+            half4 frag (v2f i) : SV_Target
             {
                 float3 n = normalize(i.normal);
 
-                if(_Mode == 0)
-                    return float4(GetSH9(n),1);
-                return float4(GetSH16(n),1);
+                if (_Mode == 0)
+                    return half4(GetSH9(n), 1.0);
+                if (_Mode == 2)
+                    return half4(GetSH9Irradiance(n), 1.0);
+                return half4(GetSH16(n), 1.0);
             }
             ENDCG
         }
